@@ -1,0 +1,370 @@
+"""
+WoS (Web of Science) 文献数据处理脚本
+功能：从WoS导出的txt文件中提取DOI、作者、引用数量和被引用期刊信息，输出为CSV格式
+输出格式：doi-authors-参考文献数量NR-绝对期刊数量（去重后的数量）-期刊1-计数-期刊2-计数-……
+"""
+
+import re
+import csv
+from collections import Counter, defaultdict
+import argparse
+import os
+
+
+class WoSParser:
+    def __init__(self):
+        self.records = []
+
+    def parse_wos_file(self, file_path):
+        """
+        解析WoS导出的txt文件
+        """
+        with open(file_path, 'r', encoding='utf-8', errors='ignore') as file:
+            content = file.read()
+
+        # 按记录分割，每个记录以PT开始，以ER结束
+        records = re.split(r'\n(?=PT\s)', content)
+
+        for record in records:
+            if not record.strip():
+                continue
+
+            parsed_record = self.parse_single_record(record)
+            if parsed_record:
+                self.records.append(parsed_record)
+
+        print(f"成功解析 {len(self.records)} 条记录")
+
+    def parse_single_record(self, record_text):
+        """
+        解析单条记录
+        """
+        record = {
+            'doi': '',
+            'authors': '',
+            'total_references_count': 0,
+            'unique_journals_count': 0,
+            'journal_counts': {}
+        }
+
+        lines = record_text.strip().split('\n')
+        current_field = None
+        field_content = []
+
+        for line in lines:
+            # 检查是否是新的字段标签（两个大写字母后跟空格）
+            if re.match(r'^[A-Z]{2}\s', line):
+                # 保存前一个字段的内容
+                if current_field and field_content:
+                    content = '\n'.join(field_content)  # 保持换行，特别对CR字段重要
+                    self.process_field(record, current_field, content)
+
+                # 开始新字段
+                current_field = line[:2]
+                field_content = [line[3:].strip()]
+            else:
+                # 继续当前字段的内容（保持原始格式，特别是CR字段的缩进）
+                if current_field:
+                    field_content.append(line.strip())
+
+        # 处理最后一个字段
+        if current_field and field_content:
+            content = '\n'.join(field_content)
+            self.process_field(record, current_field, content)
+
+        return record if (record['doi'] or record['authors']) else None
+
+    def process_field(self, record, field_code, content):
+        """
+        处理特定字段
+        """
+        if field_code == 'DI':  # DOI
+            record['doi'] = content.strip()
+
+        elif field_code == 'AU':  # 作者
+            # 处理作者列表，每行一个作者
+            authors = []
+            for line in content.split('\n'):
+                author = line.strip()
+                if author:
+                    authors.append(author)
+            record['authors'] = '; '.join(authors)
+
+        elif field_code == 'CR':  # 引用文献
+            # WoS的CR字段格式：每行是一个完整的引用
+            citations = []
+            for line in content.split('\n'):
+                citation = line.strip()
+                if citation:
+                    citations.append(citation)
+
+            record['total_references_count'] = len(citations)
+            print(f"处理 {len(citations)} 条引用文献...")  # 调试信息
+
+            # 提取期刊信息
+            journal_counts = Counter()
+            for i, citation in enumerate(citations):
+                journal = self.extract_journal_from_citation(citation)
+                if journal:
+                    journal_counts[journal] += 1
+                    if i < 5:  # 打印前5个期刊用于调试
+                        print(f"引用 {i + 1}: {journal}")
+                elif i < 5:  # 打印前5个失败的引用用于调试
+                    print(f"未能提取期刊 {i + 1}: {citation}")
+
+            record['journal_counts'] = dict(journal_counts)
+            record['unique_journals_count'] = len(journal_counts)
+            print(f"共提取到 {len(journal_counts)} 个不同期刊\n")
+
+        elif field_code == 'NR':  # 引用文献数量（如果有的话）
+            try:
+                record['total_references_count'] = int(content.strip())
+            except ValueError:
+                pass
+
+    def extract_journal_from_citation(self, citation):
+        """
+        从引用文献中提取期刊名称
+        根据WoS格式：
+        ARNOLD Z, 1961, COLLECT CZECH CHEM C, V26, P3059
+        BAKUZIS P, 1981, J ORG CHEM, V46, P235, DOI 10.1021/jo00315a002
+
+        格式：作者, 年份, 期刊名, 卷号, 页码, [DOI]
+        """
+        try:
+            citation = citation.strip()
+            if not citation:
+                return None
+
+            # 按逗号分割
+            parts = [part.strip() for part in citation.split(',')]
+
+            if len(parts) < 3:
+                return None
+
+            # 期刊名通常在第3个位置（索引2）
+            journal = parts[2].strip()
+
+            # 清理期刊名
+            cleaned_journal = self.clean_journal_name(journal)
+
+            if cleaned_journal and self.is_valid_journal_name(cleaned_journal):
+                return cleaned_journal
+
+            return None
+
+        except Exception as e:
+            print(f"解析引用文献时出错: {citation[:50]}... 错误: {e}")
+            return None
+
+    def clean_journal_name(self, journal):
+        """清理期刊名称"""
+        if not journal:
+            return None
+
+        # 去除多余的空格
+        journal = ' '.join(journal.split())
+
+        # 去除末尾的标点符号
+        journal = journal.strip('.,;:')
+
+        return journal if journal else None
+
+    def is_valid_journal_name(self, journal):
+        """检查是否是有效的期刊名称"""
+        if not journal or len(journal) < 2:
+            return False
+
+        # 排除明显不是期刊的内容
+        invalid_patterns = [
+            r'^V\d+',  # 卷号 (V26, V46等)
+            r'^P\d+',  # 页码 (P3059等)
+            r'^DOI',  # DOI
+            r'^\d{4}$',  # 年份
+            r'^\d+$',  # 纯数字
+        ]
+
+        for pattern in invalid_patterns:
+            if re.match(pattern, journal, re.IGNORECASE):
+                return False
+
+        return True
+
+    def export_to_csv(self, output_path):
+        """
+        导出为CSV格式
+        格式: doi, authors, total_references_count, unique_journals_count, journal1, count1, journal2, count2, ...
+        """
+        if not self.records:
+            print("没有数据可导出")
+            return
+
+        # 找到最大的期刊数量，确定CSV列数
+        max_journals = max(len(record['journal_counts']) for record in self.records)
+
+        # 创建表头
+        headers = ['doi', 'authors', 'total_references_count', 'unique_journals_count']
+        for i in range(max_journals):
+            headers.extend([f'journal_{i + 1}', f'count_{i + 1}'])
+
+        with open(output_path, 'w', newline='', encoding='utf-8') as csvfile:
+            writer = csv.writer(csvfile)
+            writer.writerow(headers)
+
+            for record in self.records:
+                row = [
+                    record['doi'],
+                    record['authors'],
+                    record['total_references_count'],
+                    record['unique_journals_count']
+                ]
+
+                # 按引用次数降序排列期刊
+                sorted_journals = sorted(
+                    record['journal_counts'].items(),
+                    key=lambda x: x[1],
+                    reverse=True
+                )
+
+                # 添加期刊和计数
+                for journal, count in sorted_journals:
+                    row.extend([journal, count])
+
+                # 填充空白列
+                remaining_cols = max_journals * 2 - len(sorted_journals) * 2
+                row.extend([''] * remaining_cols)
+
+                writer.writerow(row)
+
+        print(f"数据已导出到: {output_path}")
+        print(f"共导出 {len(self.records)} 条记录")
+
+
+def process_single_file(input_file, output_file):
+    """处理单个文件"""
+    wos_parser = WoSParser()
+    try:
+        print(f"开始处理文件: {input_file}")
+        wos_parser.parse_wos_file(input_file)
+        wos_parser.export_to_csv(output_file)
+        print(f"文件处理完成: {output_file}")
+        return True
+    except Exception as e:
+        print(f"处理文件 {input_file} 时出错: {e}")
+        return False
+
+
+def process_multiple_files(input_dir, output_dir=None):
+    """批量处理目录中的所有txt文件"""
+    if output_dir is None:
+        output_dir = input_dir
+
+    # 确保输出目录存在
+    os.makedirs(output_dir, exist_ok=True)
+
+    # 查找所有txt文件
+    txt_files = []
+    for file in os.listdir(input_dir):
+        if file.lower().endswith('.txt'):
+            txt_files.append(file)
+
+    if not txt_files:
+        print(f"在目录 {input_dir} 中没有找到txt文件")
+        return
+
+    print(f"找到 {len(txt_files)} 个txt文件")
+
+    successful = 0
+    failed = 0
+
+    for txt_file in txt_files:
+        input_path = os.path.join(input_dir, txt_file)
+        output_file = txt_file.replace('.txt', '_processed.csv')
+        output_path = os.path.join(output_dir, output_file)
+
+        if process_single_file(input_path, output_path):
+            successful += 1
+        else:
+            failed += 1
+
+    print(f"\n批量处理完成!")
+    print(f"成功处理: {successful} 个文件")
+    print(f"处理失败: {failed} 个文件")
+
+
+def merge_all_results(input_dir, output_file='merged_wos_data.csv'):
+    """合并所有处理结果到一个CSV文件"""
+    wos_parser = WoSParser()
+
+    # 查找所有txt文件并处理
+    txt_files = [f for f in os.listdir(input_dir) if f.lower().endswith('.txt')]
+
+    if not txt_files:
+        print(f"在目录 {input_dir} 中没有找到txt文件")
+        return
+
+    print(f"找到 {len(txt_files)} 个txt文件，开始合并处理...")
+
+    for txt_file in txt_files:
+        input_path = os.path.join(input_dir, txt_file)
+        try:
+            print(f"处理文件: {txt_file}")
+            wos_parser.parse_wos_file(input_path)
+        except Exception as e:
+            print(f"处理文件 {txt_file} 时出错: {e}")
+
+    # 导出合并结果
+    if wos_parser.records:
+        wos_parser.export_to_csv(output_file)
+        print(f"\n所有数据已合并到: {output_file}")
+    else:
+        print("没有成功处理任何数据")
+
+
+def main():
+    parser = argparse.ArgumentParser(description='处理WoS导出的txt文件')
+    parser.add_argument('input', help='输入文件路径或目录路径')
+    parser.add_argument('-o', '--output', help='输出文件路径或目录路径')
+    parser.add_argument('-m', '--mode', choices=['single', 'batch', 'merge'],
+                        default='auto', help='处理模式: single(单文件), batch(批量), merge(合并), auto(自动检测)')
+
+    args = parser.parse_args()
+
+    # 检查输入路径是否存在
+    if not os.path.exists(args.input):
+        print(f"错误: 找不到输入路径 {args.input}")
+        return
+
+    # 自动检测模式
+    if args.mode == 'auto':
+        if os.path.isfile(args.input):
+            args.mode = 'single'
+        else:
+            args.mode = 'batch'
+
+    try:
+        if args.mode == 'single':
+            # 单文件处理
+            output_file = args.output or args.input.replace('.txt', '_processed.csv')
+            process_single_file(args.input, output_file)
+
+        elif args.mode == 'batch':
+            # 批量处理
+            output_dir = args.output or args.input
+            process_multiple_files(args.input, output_dir)
+
+        elif args.mode == 'merge':
+            # 合并处理
+            output_file = args.output or 'merged_wos_data.csv'
+            merge_all_results(args.input, output_file)
+
+        print("处理完成!")
+
+    except Exception as e:
+        print(f"处理过程中出错: {e}")
+
+
+if __name__ == "__main__":
+    input_folder = r"/Users/yu/Desktop/nobel/wos/medicine"  # txt文件夹路径
+    output_file = "merged_wos_data.csv"         # 输出文件名
+    merge_all_results(input_folder, output_file)
